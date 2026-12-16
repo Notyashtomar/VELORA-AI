@@ -1,0 +1,29 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+}
+
+body {
+  background: #070b14;
+  color: #e8eef7;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #2a3850 transparent;
+}
+
+table {
+  border-collapse: collapse;
+}
+
+input, select, button, textarea {
+  font: inherit;
+}
+
+::selection {
+  background: rgba(198, 163, 106, 0.35);
+}

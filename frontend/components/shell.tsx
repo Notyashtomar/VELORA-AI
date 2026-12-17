@@ -85,18 +85,36 @@ function Topbar() {
   const { analysis, loading, openTicker, refresh, period, setPeriod, currency, setCurrency, saveStudy, user } = useWorkspace();
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<CompanyHit[]>([]);
+  const [searchState, setSearchState] = useState<"idle" | "loading" | "empty" | "error">("idle");
   const [saveError, setSaveError] = useState<string | null>(null);
   const profile = analysis?.profile;
 
   useEffect(() => {
-    if (query.trim().length < 2) {
+    const text = query.trim();
+    if (text.length < 2) {
       setHits([]);
+      setSearchState("idle");
       return;
     }
+    setSearchState("loading");
+    let active = true;
     const handle = setTimeout(() => {
-      api.search(query).then((result) => setHits(result.results)).catch(() => setHits([]));
+      api.search(text)
+        .then((result) => {
+          if (!active) return;
+          setHits(result.results);
+          setSearchState(result.results.length ? "idle" : "empty");
+        })
+        .catch(() => {
+          if (!active) return;
+          setHits([]);
+          setSearchState("error");
+        });
     }, 250);
-    return () => clearTimeout(handle);
+    return () => {
+      active = false;
+      clearTimeout(handle);
+    };
   }, [query]);
 
   async function onSave(event: FormEvent) {
@@ -111,15 +129,18 @@ function Topbar() {
 
   const upside = analysis?.dcf?.upside;
   return (
-    <header className="flex h-14 items-center gap-3 border-b border-line bg-[#0b1220] px-4">
+    <header className="relative z-40 flex h-14 items-center gap-3 border-b border-line bg-[#0b1220] px-4">
       <form className="relative w-72" onSubmit={(event) => { event.preventDefault(); if (hits[0]) { openTicker(hits[0].ticker); setQuery(""); setHits([]); } }}>
         <Search size={14} className="absolute left-2 top-2.5 text-mist" />
         <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search company or ticker" className="w-full border border-line bg-ink py-1.5 pl-7 pr-2 text-[13px] outline-none focus:border-gold" />
-        {hits.length > 0 && (
-          <ul className="absolute z-20 mt-1 max-h-72 w-full overflow-auto border border-line bg-panel">
+        {(hits.length > 0 || searchState === "loading" || searchState === "empty" || searchState === "error") && (
+          <ul className="absolute left-0 right-0 top-full z-40 mt-1 max-h-72 overflow-auto border border-line bg-panel shadow-lg">
+            {searchState === "loading" && hits.length === 0 && <li className="px-2 py-2 text-[12px] text-mist">Searching…</li>}
+            {searchState === "empty" && <li className="px-2 py-2 text-[12px] text-mist">No listed companies matched.</li>}
+            {searchState === "error" && <li className="px-2 py-2 text-[12px] text-down">Search did not complete. Try again.</li>}
             {hits.map((hit) => (
-              <li key={hit.ticker}>
-                <button type="button" className="block w-full px-2 py-1.5 text-left hover:bg-white/5" onClick={() => { openTicker(hit.ticker); setQuery(""); setHits([]); }}>
+              <li key={`${hit.ticker}-${hit.exchange || ""}`}>
+                <button type="button" className="block w-full px-2 py-1.5 text-left hover:bg-white/5" onClick={() => { openTicker(hit.ticker); setQuery(""); setHits([]); setSearchState("idle"); }}>
                   <span className="font-mono text-[12px] text-gold">{hit.ticker}</span>
                   <span className="ml-2 text-[12px] text-mist">{hit.name}</span>
                 </button>

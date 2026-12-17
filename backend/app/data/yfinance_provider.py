@@ -16,6 +16,7 @@ from yfinance.exceptions import YFRateLimitError
 from app.data.canonical import classify_company, frames_to_statements, utc_now
 from app.data.errors import DataUnavailable
 from app.data.universe import PEER_SUGGESTIONS
+from app.data.yahoo_direct import latest_close, load_market_bundle
 
 STANDALONE_REASON = (
     "The connected market-data provider returns consolidated, standardised statements. "
@@ -36,29 +37,36 @@ class YFinanceProvider:
         }
 
     def search(self, query: str) -> list[dict[str, Any]]:
+        # yfinance.Search goes through a session Yahoo is rate-limiting.
+        # The public search endpoint still answers, so use that directly.
         try:
-            found = yf.Search(query, max_results=8)
-            quotes = getattr(found, "quotes", None) or []
+            import httpx
+
+            response = httpx.get(
+                "https://query1.finance.yahoo.com/v1/finance/search",
+                params={"q": query, "quotesCount": 10, "newsCount": 0},
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=8,
+            )
+            response.raise_for_status()
+            quotes = response.json().get("quotes") or []
         except Exception:
             return []
         hits = []
         for quote in quotes:
             if not isinstance(quote, dict):
                 continue
-            symbol = quote.get("symbol")
-            if not symbol:
+            if (quote.get("quoteType") or "").upper() != "EQUITY":
                 continue
-            quote_type = (quote.get("quoteType") or quote.get("typeDisp") or "").upper()
-            if quote_type and quote_type not in {"EQUITY", "ETF"}:
-                if quote_type not in {"EQUITY"}:
-                    continue
-            if quote_type == "ETF":
+            symbol = quote.get("symbol")
+            name = quote.get("shortname") or quote.get("longname") or symbol
+            if not symbol or not name or "warrant" in str(name).lower():
                 continue
             hits.append(
                 {
                     "ticker": symbol,
-                    "name": quote.get("shortname") or quote.get("longname") or symbol,
-                    "exchange": quote.get("exchange"),
+                    "name": name,
+                    "exchange": quote.get("exchDisp") or quote.get("exchange"),
                     "country": None,
                     "currency_hint": quote.get("currency") or quote.get("financialCurrency"),
                     "source": self.name,
@@ -67,15 +75,48 @@ class YFinanceProvider:
         return hits
 
     def bundle(self, ticker: str, period_type: str = "annual") -> tuple[dict, dict, dict]:
-        """Profile, statements and prices from one ticker object."""
-        instrument = yf.Ticker(ticker)
-        info = self._info_from(instrument, ticker)
-        profile = self._profile_from_info(info, ticker)
-        statements = self._statements_from(instrument, ticker, period_type, info)
+        """Profile, statements and prices. Direct Yahoo endpoints are tried before yfinance."""
         try:
-            prices = self._prices_from(instrument, ticker)
-        except DataUnavailable as exc:
-            prices = {"ticker": ticker, "dates": [], "close": [], "error": exc.message, "source": self.name, "demonstration": False}
+            return self._bundle_direct(ticker, period_type)
+        except DataUnavailable:
+            instrument = yf.Ticker(ticker)
+            info = self._info_from(instrument, ticker)
+            profile = self._profile_from_info(info, ticker)
+            statements = self._statements_from(instrument, ticker, period_type, info)
+            try:
+                prices = self._prices_from(instrument, ticker)
+            except DataUnavailable as exc:
+                prices = {"ticker": ticker, "dates": [], "close": [], "error": exc.message, "source": self.name, "demonstration": False}
+            return profile, statements, prices
+
+    def _bundle_direct(self, ticker: str, period_type: str) -> tuple[dict, dict, dict]:
+        info, income, balance, cash, prices = load_market_bundle(ticker, period_type)
+        profile = self._profile_from_info(info, ticker)
+        profile["source"] = "Yahoo Finance"
+        for key, source, kind in (
+            ("market_cap", "Yahoo Finance share price × reported ordinary shares", info.get("_market_cap_kind")),
+            ("share_price", "Yahoo Finance chart regularMarketPrice", "vendor" if info.get("regularMarketPrice") is not None else "unavailable"),
+            ("enterprise_value", "Market capitalisation + book debt − cash", info.get("_enterprise_kind")),
+            ("shares_outstanding", "Yahoo Finance fundamentals OrdinarySharesNumber", info.get("_shares_kind")),
+            ("beta", "Yahoo Finance", "unavailable"),
+        ):
+            profile["provenance"][key] = {
+                "source": source,
+                "retrieved_at": profile["retrieved_at"],
+                "currency": profile.get("currency") if key not in {"beta", "shares_outstanding"} else None,
+                "kind": kind or "unavailable",
+            }
+        statements = frames_to_statements(
+            income,
+            balance,
+            cash,
+            ticker=ticker.upper(),
+            provider="Yahoo Finance",
+            period_type=period_type,
+            currency=info.get("financialCurrency") or info.get("currency"),
+            max_periods=12 if period_type == "quarterly" else 5,
+            standalone_reason=STANDALONE_REASON,
+        )
         return profile, statements, prices
 
     def profile(self, ticker: str) -> dict[str, Any]:
@@ -219,13 +260,12 @@ class YFinanceProvider:
 
     def _yield_quote(self, symbol: str) -> dict[str, float] | None:
         try:
-            history = yf.Ticker(symbol).history(period="10d")
+            raw = latest_close(symbol)
         except Exception:
             return None
-        if history is None or history.empty or "Close" not in history.columns:
+        if raw is None:
             return None
-        raw = float(history["Close"].dropna().iloc[-1])
-        return {"raw": raw}
+        return {"raw": float(raw)}
 
     def _info(self, ticker: str) -> dict:
         return self._info_from(yf.Ticker(ticker), ticker)
